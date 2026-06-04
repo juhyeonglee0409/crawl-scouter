@@ -1,0 +1,6 @@
+httpx
+protego
+brotli
+zstandard
+selectolax
+playwright

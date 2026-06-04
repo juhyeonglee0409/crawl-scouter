@@ -1,0 +1,46 @@
+======================================================================
+Crawl Scout Report
+======================================================================
+URL: https://quotes.toscrape.com/js/
+판정 일시: 2026-06-04 02:26:20
+진단 UA: CharlesSmith/0.8
+사용한 crawl-delay: 2.0초
+
+── Phase 1 - 경량 진단 ──
+- HTTP: 200 / text/html; charset=utf-8 / 5,808 bytes / 1496ms
+  · <title>: Quotes to Scrape
+- 렌더링: csr
+  · confidence 0.60 (중신뢰)
+  · evidence: 보이는 콘텐츠 적음 (65자, 의미 노드 0개) + 스크립트 비중 높음 (3개/4958자) — CSR 의심 [강도 0.2]
+- 데이터 위치: 구조화 배열 미발견
+- 프레임워크 마커: 발견 안 됨
+- selector 안정성: stable
+  · 클래스명 안정적 (0% 난수)
+
+── Phase 2 - 브라우저 진단 (v0.4) ──
+- 상태: 완료
+  · rendered URL: https://quotes.toscrape.com/js/
+  · rendered HTTP: 200
+  · rendered HTML: 8,985 bytes / 8531ms
+  · rendered <title>: Quotes to Scrape
+- 렌더링 후 판정: SSR_STATIC (HTML 구조 데이터, 페이지네이션 확인 권장)
+  · confidence 0.60 (중신뢰)
+  · evidence: 데이터 배열 winner='html.div.quote#0' (점수 0.66, 길이 10, 샘플 키: ['text', 'author', 'tag']) [강도 0.4]
+- 브라우저 관찰 API 후보: 없음
+- 설정된 쿠키: 없음
+
+── 종합 ──
+- 1단계 판정: csr
+- 2단계 판정: SSR_STATIC (HTML 구조 데이터, 페이지네이션 확인 권장)
+- 결론: 브라우저 렌더링 후 데이터 상태가 달라짐 - JS 렌더링 경로 우선 검토
+
+── 허용 여부 축 ──
+- robots.txt: HTTP 404 (없음)
+  · robots 기준 제한 신호 없음 (RFC 9309 4xx: robots 미존재로 간주)
+- sitemap 후보: 발견 안 됨
+
+── 숨은 API·수집 신호 (v0.3 머지) ──
+
+[이후 버전에서]
+  · verification mock 테스트셋
+======================================================================
