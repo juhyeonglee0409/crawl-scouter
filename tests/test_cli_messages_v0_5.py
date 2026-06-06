@@ -71,7 +71,7 @@ version_run = subprocess.run(
 )
 check(
     "--version 출력",
-    version_run.returncode == 0 and version_run.stdout.strip() == "CrawlScouter 0.8 (CharlesSmith)",
+    version_run.returncode == 0 and version_run.stdout.strip() == "CrawlScouter 0.8.1 (CharlesSmith)",
     version_run.stdout + version_run.stderr,
 )
 

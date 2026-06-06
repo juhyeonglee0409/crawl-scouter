@@ -1,8 +1,8 @@
-﻿# Crawl Scouter v0.8 Review Package
+﻿# Crawl Scouter v0.8.1 Review Package
 
 Generated: 20260604_040826
-Package: crawl-scouter 0.8
-Verification: 511 PASS / 0 FAIL
+Package: crawl-scouter 0.8.1
+Verification: 513 PASS / 0 FAIL
 PyPI check: python -m pip index versions crawl-scouter
 Install check: python -m pip install crawl-scouter
 

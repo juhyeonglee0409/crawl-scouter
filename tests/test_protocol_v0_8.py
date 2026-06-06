@@ -72,8 +72,8 @@ def base_report(**overrides):
     return ScoutReport(
         url=overrides.pop("url", "https://example.com/products"),
         timestamp="2026-06-03 00:00:00",
-        diagnostic_version="0.8",
-        diagnostic_ua="CharlesSmith/0.8",
+        diagnostic_version="0.8.1",
+        diagnostic_ua="CharlesSmith/0.8.1",
         delay_used=2.0,
         robots=RobotsResult(
             fetched=True,

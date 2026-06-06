@@ -109,8 +109,8 @@ def base_report(**overrides):
 
 
 print("\n=== 1) Version and packaging consistency ===")
-check("VERSION is 0.8", VERSION == "0.8", VERSION)
-check("DEFAULT_UA keeps Charles Smith persona with current version", DEFAULT_UA == "CharlesSmith/0.8", DEFAULT_UA)
+check("VERSION is 0.8.1", VERSION == "0.8.1", VERSION)
+check("DEFAULT_UA keeps Charles Smith persona with current version", DEFAULT_UA == "CharlesSmith/0.8.1", DEFAULT_UA)
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 help_run = subprocess.run(
@@ -119,7 +119,7 @@ help_run = subprocess.run(
     text=True,
     encoding="utf-8",
 )
-check("CLI help shows v0.8", help_run.returncode == 0 and "Crawl Scout Diagnostic v0.8" in help_run.stdout)
+check("CLI help shows v0.8.1", help_run.returncode == 0 and "Crawl Scout Diagnostic v0.8.1" in help_run.stdout)
 
 requirements = open(os.path.join(root, "requirements.txt"), encoding="utf-8").read()
 requirements_llm = open(os.path.join(root, "requirements-llm.txt"), encoding="utf-8").read()

@@ -41,7 +41,7 @@ Syntax/import smoke:
 ```bash
 python -m py_compile schemas.py fetcher.py robots.py detection.py rendering.py api_candidates.py playwright_phase2.py llm_layer.py protocol_builder.py report_text.py report_html.py scouter.py
 python -m mypy
-python -c "import scouter; import schemas; assert schemas.VERSION == '0.8'"
+python -c "import scouter; import schemas; assert schemas.VERSION == '0.8.1'"
 scouter --version
 scouter https://example.com/ --html --out-dir reports
 ```
@@ -52,7 +52,7 @@ scouter https://example.com/ --html --out-dir reports
 - `python -m mypy` succeeds with `0` issues; keep `check_untyped_defs` and `disallow_incomplete_defs` enabled.
 - `python -c "import scouter"` succeeds.
 - `pip install -e .`, `scouter --version`, and `scouter --help` succeed.
-- `schemas.VERSION == "0.8"`.
+- `schemas.VERSION == "0.8.1"`.
 - New behavior has a synthetic fixture test; no live-site test.
 - Architecture or CLI changes update `README.md` and `PROGRESS_CHECKLIST.md`.
 

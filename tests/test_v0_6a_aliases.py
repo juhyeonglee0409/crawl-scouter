@@ -65,7 +65,7 @@ def make_http(status, headers=None, title=None):
 
 
 print("\n=== 1) canonical names ===")
-check("DEFAULT_UA는 CharlesSmith/0.8", DEFAULT_UA == "CharlesSmith/0.8", DEFAULT_UA)
+check("DEFAULT_UA는 CharlesSmith/0.8.1", DEFAULT_UA == "CharlesSmith/0.8.1", DEFAULT_UA)
 
 gate = GateSignal(
     access_restricted=True,

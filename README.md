@@ -230,7 +230,7 @@ python -m pytest test_*.py     # or run individually
 Scouter is the first tool in the Isaac's Gunsmith ecosystem:
 
 ```
-Charles (Scouter) — diagnose          ✅ v0.8
+Charles (Scouter) — diagnose          ✅ v0.8.1
 Arthur            — collect            🔧 next
 Pearson           — store + version    ⬜
 Susan             — verify             ⬜
@@ -250,4 +250,4 @@ Issues and PRs welcome. If Scouter misdiagnoses a site, open an issue with the U
 
 ---
 
-*Built by [Isaac](https://github.com/juhyeonglee0409). UA: `CharlesSmith/0.8`.*
+*Built by [Isaac](https://github.com/juhyeonglee0409). UA: `CharlesSmith/0.8.1`.*
