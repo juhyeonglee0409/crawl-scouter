@@ -11,3 +11,6 @@ tests/__pycache__/
 reports/*.html
 reports/*.json
 report.html
+.DS_Store
+__MACOSX/
+.venv/

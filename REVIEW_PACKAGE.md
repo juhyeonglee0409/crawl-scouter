@@ -20,7 +20,6 @@ Included:
 - Source modules
 - Packaging metadata
 - README, QUICKSTART, CHANGELOG, LICENSE, AGENTS
-- docs/ handover and memo files
 - tests/test_*.py only
 - QA summaries and release smoke outputs
 
