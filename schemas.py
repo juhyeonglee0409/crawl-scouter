@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Any, Optional
 
-VERSION = "0.8"
+VERSION = "0.8.1"
 DEFAULT_UA = f"CharlesSmith/{VERSION}"
 TIMEOUT = 15.0
 RETRIES = 2

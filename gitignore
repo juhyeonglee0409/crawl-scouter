@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+.env
+.codex_deps/
+tests/__pycache__/
+reports/*.html
+reports/*.json
+report.html
+.DS_Store
+__MACOSX/
+.venv/
