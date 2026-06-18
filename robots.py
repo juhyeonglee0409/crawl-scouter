@@ -267,6 +267,13 @@ def probe_sitemap_candidates(fetcher: Fetcher, host_url: str, robots_sitemaps: l
             status = resp.status_code
             ctype = resp.headers.get("content-type", "")
             likely, reason = classify_sitemap_head_response(url, source, status, ctype)
+        except RuntimeError as exc:
+            if "budget exceeded" in str(exc):
+                status, ctype, likely, reason = None, None, False, str(exc)
+                if source == "robots":
+                    results.append(SitemapCandidate(url, source, status, ctype, likely, reason))
+                break
+            status, ctype, likely, reason = None, None, False, "HEAD failed"
         except Exception:
             status, ctype, likely, reason = None, None, False, "HEAD 실패"
         if status == 200 or source == "robots":

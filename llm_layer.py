@@ -590,6 +590,26 @@ def _best_path_for_llm(report: ScoutReport, api_candidates: list[dict]) -> dict:
     extra = report.extra_signals or {}
     gate_status = extra.get("gate_status")
     if report.rendering_judgment.value == RenderMode.VERIFICATION_GATE.value:
+        profile_phase2 = extra.get("phase2_profile")
+        profile_cleared = gate_status == "profile_cleared" or bool(
+            _get(profile_phase2, "checkpoint_cleared") and _get(profile_phase2, "ok")
+        )
+        if profile_cleared:
+            if extra.get("rsc_payload_candidates") or _get(profile_phase2, "rsc_payload_candidates"):
+                return {
+                    "method": BestPath.RSC_PAYLOAD.value,
+                    "reason": "profile transport cleared verification and RSC payload exists",
+                }
+            rendered = _get(_get(profile_phase2, "rendered_judgment"), "value", "") or ""
+            if rendered.lower().startswith("ssr_") or rendered == RenderMode.STATIC_HTML.value:
+                return {
+                    "method": BestPath.REQUESTS.value,
+                    "reason": "profile transport cleared verification and HTML data evidence exists",
+                }
+            return {
+                "method": BestPath.PLAYWRIGHT.value,
+                "reason": "profile transport cleared verification but static data evidence is weak",
+            }
         if gate_status == GateStatus.PASSED.value:
             if api_candidates:
                 return {"method": BestPath.API_DIRECT.value, "reason": "verification 통과 후 API 후보 확인"}

@@ -36,7 +36,7 @@ def verify_api_candidates_head(
             status = resp.status_code
             ct = (resp.headers.get("content-type") or "").lower().strip()
 
-            if status == 200 and "application/json" in ct:
+            if status == 200 and "json" in ct:
                 results.append(
                     ApiHeadResult(
                         cand.url, cand.grade, "A", status, ct, "confirmed", "HEAD 200 + application/json → A급 확정"

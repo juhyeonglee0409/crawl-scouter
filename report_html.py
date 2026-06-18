@@ -102,6 +102,21 @@ def _data_summary_from_judgment(judgment: Optional[Judgment]) -> dict:
 
 def _primary_data_summary(r: ScoutReport) -> dict:
     ex = _ex(r)
+    rsc = _rsc_payload_candidates(r)
+    if rsc:
+        keys = []
+        rows = 0
+        for item in rsc:
+            rows += int(getattr(item, "rows", 0) or 0)
+            for key in getattr(item, "keys", []) or []:
+                if key not in keys:
+                    keys.append(key)
+        return {
+            "winner": "next_rsc.payload",
+            "array_length": rows or None,
+            "sample_keys": ", ".join(keys[:12]),
+            "source": "profile_phase2_rsc",
+        }
     if ex.get("data_summary"):
         return ex["data_summary"]
     phase2 = ex.get("phase2")
@@ -123,6 +138,20 @@ def _phase1_data_summary(r: ScoutReport) -> dict:
 def _phase2_result(r: ScoutReport) -> Optional[PlaywrightPhase2Result]:
     phase2 = _ex(r).get("phase2")
     return phase2 if isinstance(phase2, PlaywrightPhase2Result) else phase2
+
+
+def _profile_phase2_result(r: ScoutReport) -> Any | None:
+    return _ex(r).get("phase2_profile")
+
+
+def _rsc_payload_candidates(r: ScoutReport) -> list[Any]:
+    value = _ex(r).get("rsc_payload_candidates")
+    if value:
+        return list(value)
+    phase2 = _profile_phase2_result(r)
+    if phase2:
+        return list(getattr(phase2, "rsc_payload_candidates", None) or [])
+    return []
 
 
 def _browser_observed_apis(r: ScoutReport) -> list[BrowserApiObservation]:
@@ -202,6 +231,29 @@ def _challenge_status_text(r: ScoutReport, phase2: Optional[PlaywrightPhase2Resu
 
 def _choose_best_path(r: ScoutReport) -> dict:
     """효율성 우선 경로. 우선순위: sitemap > api_direct > requests > playwright."""
+    profile_phase2 = _profile_phase2_result(r)
+    if profile_phase2 and getattr(profile_phase2, "checkpoint_cleared", False):
+        if _rsc_payload_candidates(r):
+            return {
+                "method": BestPath.RSC_PAYLOAD.value,
+                "label": "RSC payload",
+                "headline": "Profile transport reached Next.js RSC payloads",
+                "why": "Phase 2 reached actual HTML with an approved browser profile, and self.__next_f.push payload arrays were found.",
+            }
+        rendered = getattr(getattr(profile_phase2, "rendered_judgment", None), "value", "") or ""
+        if rendered.lower().startswith("ssr_") or rendered == RenderMode.STATIC_HTML.value:
+            return {
+                "method": BestPath.REQUESTS.value,
+                "label": "Requests",
+                "headline": "Profile transport reached reusable HTML",
+                "why": "Phase 2 reached actual HTML with an approved browser profile and the returned HTML contains data evidence.",
+            }
+        return {
+            "method": BestPath.PLAYWRIGHT.value,
+            "label": "Playwright",
+            "headline": "Profile transport cleared the boundary",
+            "why": "Phase 2 reached actual HTML, but reusable static data evidence was not confirmed. Browser rendering is the safer first collector.",
+        }
     phase2 = _phase2_result(r)
     observed = _valid_gate_apis(r)
     if _is_phase1_challenge(r):
@@ -259,9 +311,9 @@ def _choose_best_path(r: ScoutReport) -> dict:
     value = r.rendering_judgment.value or ""
     rendered_value = phase2.rendered_judgment.value if phase2 and phase2.ok and phase2.rendered_judgment else ""
     html_viable = (
-        value.startswith("SSR_")
+        value.lower().startswith("ssr_")
         or value == RenderMode.STATIC_HTML.value
-        or rendered_value.startswith("SSR_")
+        or rendered_value.lower().startswith("ssr_")
         or rendered_value == RenderMode.STATIC_HTML.value
     )
     if html_viable:
@@ -522,6 +574,7 @@ def _estimated_work(r: ScoutReport, best: dict) -> dict:
     score = {
         BestPath.SITEMAP_FIRST.value: 1,
         BestPath.API_DIRECT.value: 1,
+        BestPath.RSC_PAYLOAD.value: 1,
         BestPath.REQUESTS.value: 2,
         BestPath.PLAYWRIGHT.value: 3,
         BestPath.MANUAL_REVIEW.value: 5,
@@ -738,8 +791,20 @@ def format_html_report(r: ScoutReport) -> str:
             f'<span class="muted">{_h(getattr(c, "reason", ""))}</span></li>'
         )
     api_list = "\n".join(api_items) or '<li class="muted">API 후보 없음</li>'
+    rsc_candidates = _rsc_payload_candidates(r)
+    rsc_items = (
+        "\n".join(
+            f'<li>{_h(getattr(item, "classification", "rsc_payload"))} '
+            f'<span class="muted">{_h(getattr(item, "rows", 0))} rows; '
+            f'keys: {_h(", ".join((getattr(item, "keys", None) or [])[:8]))}</span></li>'
+            for item in rsc_candidates[:8]
+        )
+        or '<li class="muted">RSC payload candidates not found</li>'
+    )
 
     data_source = "Phase 2 rendered HTML" if data.get("source") == "phase2" else "Phase 1 HTML"
+    if data.get("source") == "profile_phase2_rsc":
+        data_source = "Profile Phase 2 RSC payload"
     sample_keys = data.get("sample_keys") or "-"
     data_location = (
         f"배열 '{_h(data.get('winner', '?'))}' / 길이 {_h(data.get('array_length', '?'))}"
@@ -975,6 +1040,8 @@ def format_html_report(r: ScoutReport) -> str:
     <ul>{sitemap_items}</ul>
     <h3>API candidates</h3>
     <ul>{api_list}</ul>
+    <h3>RSC payload candidates</h3>
+    <ul>{rsc_items}</ul>
   </section>
 
   <section id=\"blockers-risks\" class=\"section\">

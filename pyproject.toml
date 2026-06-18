@@ -3,8 +3,8 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "crawl-scouter"
-version = "0.8.1"
+name = "scouter-charles"
+version = "0.10.1"
 description = "Pre-scraping diagnostic tool"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -22,7 +22,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+curl_cffi = ["curl_cffi"]
 llm = ["anthropic"]
+mcp = ["mcp"]
 dev = ["ruff", "mypy"]
 
 [project.scripts]
@@ -32,19 +34,24 @@ scouter = "scouter:main"
 py-modules = [
   "api_candidates",
   "bigarray_v0_2",
+  "browser_probe",
   "detection",
   "extract_arrays_v0_2",
   "fetcher",
   "fixtures_bigarray",
   "llm_layer",
   "playwright_phase2",
+  "profile_io",
+  "profile_phase2",
   "protocol_builder",
   "rendering",
   "report_html",
   "report_text",
   "robots",
+  "rsc_payloads",
   "schemas",
   "scouter",
+  "scouter_mcp",
   "signals_pro",
 ]
 
@@ -71,16 +78,20 @@ python_version = "3.10"
 files = [
   "api_candidates.py",
   "bigarray_v0_2.py",
+  "browser_probe.py",
   "detection.py",
   "extract_arrays_v0_2.py",
   "fetcher.py",
   "llm_layer.py",
   "playwright_phase2.py",
+  "profile_io.py",
+  "profile_phase2.py",
   "protocol_builder.py",
   "rendering.py",
   "report_html.py",
   "report_text.py",
   "robots.py",
+  "rsc_payloads.py",
   "schemas.py",
   "scouter.py",
   "signals_pro.py",
@@ -102,3 +113,4 @@ exclude = [
 [[tool.mypy.overrides]]
 module = "anthropic"
 ignore_missing_imports = true
+

@@ -1,253 +1,129 @@
-# Crawl Scouter
+# scouter-charles v0.10.1 Pipeline Contract
 
-**Know how to scrape a site before you write a single line of code.**
+Current specification: `SPEC_Charles_v0_10_1.md`.
 
-Scouter is a pre-scraping diagnostic tool. Give it a URL, and it tells you the best way to collect data from that site — what rendering method it uses, where the data lives, what's blocking you, and how much work it'll take.
+Charles v0.10.1 is v0.10.0 plus bounded API body summary classification for profile-intent public JSON endpoints.
 
-```
-$ scouter https://books.toscrape.com/
+The default path remains conservative: `scouter URL --json --out report.json`
+uses `httpx` first and keeps v0.8 behavior. When Phase 1 sees a checkpoint,
+HTTP 429, or another access boundary, v0.10.1 records that signal and can run a
+profile-aware Phase 2 with `curl_cffi` when the operator provides an approved
+browser profile.
 
-Best Path: requests
-Estimated Work: ~50 requests, ~2 min
-Data: 1,000 products in html.article.product_pod (name, price, availability)
-Rendering: SSR_PARTIAL — pagination needed, no JS required
-Blockers: none
-```
+## CLI
 
-No code written. No trial and error. No "let me try Playwright... no wait, maybe requests... actually it's an API."
-
-Scouter answers the question you should ask first but usually ask last: **How should I approach this site?**
-
----
-
-## Why
-
-Most scraping projects start with code and end with frustration. You write a scraper, hit a 403, switch tools, hit a CAPTCHA, add headers, get blocked again. Half your time goes to figuring out *how* to scrape — not scraping.
-
-Scouter does that figuring-out step. In under 30 seconds, it tells you:
-
-- **Best Path** — `requests`, `playwright`, `api_direct`, `sitemap`, or `manual_review`
-- **Data Location** — where the data lives (HTML tables, embedded JSON, hidden APIs, framework hydration)
-- **Blockers & Risks** — bot detection, login requirements, rate limits, PII presence
-- **Estimated Work** — total requests, estimated time, pagination strategy
-- **Execution Protocol** — a machine-readable JSON spec that a coding agent (Codex, Claude Code) can turn into a working scraper
-
-That last one is the key. Scouter doesn't just diagnose — it generates a complete protocol that an AI coding agent can execute. URL in, scraper spec out.
-
----
-
-## Install
-
-```bash
-pip install crawl-scouter
-playwright install chromium
+```powershell
+scouter https://target.example --json --out report.json
+scouter https://target.example --engage --transport curl_cffi --profile profile.json --json --out report.json
+scouter https://target.example --engage --transport curl_cffi --profile profile.json --save-raw --out-dir run_output
+scouter https://target.example --json --no-browser-probe --out report.json
 ```
 
-From source:
+Useful options:
 
-```bash
-git clone https://github.com/juhyeonglee0409/crawl-scouter.git
-cd crawl-scouter
-pip install -e .
-playwright install chromium
+- `--transport httpx|curl_cffi|playwright`
+- `--profile profile.json`
+- `--save-raw` to store allowed diagnostic artifacts
+- `--browser-probe` / `--no-browser-probe`
+- `--max-requests N`
+- `--max-runtime SECONDS`
+- `--force` for overwriting an explicit `--out` file
+
+Auto-generated output names never overwrite existing files; a numeric suffix is
+added on collision. Explicit `--out` fails if the file exists unless `--force`
+is set.
+
+## Profile Format
+
+Profile values are used in memory. Reports and generated protocols store only
+whether a profile was provided, header names, cookie names, and transport type.
+They do not store cookie/header values.
+
+```json
+{
+  "type": "browser",
+  "transport": "curl_cffi",
+  "user_agent": "Mozilla/5.0 Example Browser",
+  "headers": {
+    "X-Trace": "synthetic"
+  },
+  "cookies": {
+    "_gate": "example-cookie",
+    "session_csrf": "example-token",
+    "callback_url": "https://target.example"
+  }
+}
 ```
 
-Optional — LLM interpretation layer (requires Anthropic API key):
+## Engage Phase 2
 
-```bash
-pip install crawl-scouter[llm]
+When Phase 1 records an access boundary and a profile or `curl_cffi` transport
+is available, Charles performs a second fetch with Chrome impersonation and the
+approved profile values. If it receives HTTP 200 with actual HTML and no
+detected boundary, it records `checkpoint_cleared=true`.
+
+If Next.js RSC scripts are present, v0.10.1 counts `self.__next_f.push(...)`
+entries and summarizes payload array candidates. A generated Arthur protocol may
+select:
+
+```json
+{
+  "best_path": "rsc_payload",
+  "transport": "curl_cffi",
+  "profile_required": true,
+  "collection_plan": {
+    "source": "next_rsc_payload"
+  }
+}
 ```
 
----
+## Browser Probe
 
-## Usage
+When the generated protocol is `best_path=manual_review` or has
+`gate_status=restricted`, Charles runs a bounded Playwright browser probe by
+default. The probe diagnoses visibility and access boundaries; it does not
+bypass login, CAPTCHA, security checkpoints, or rate limits.
 
-Basic diagnosis:
+The probe records structured fields including:
 
-```bash
-scouter https://example.com/
-```
+- rendered URL, title, status code, HTML length, and visible text sample
+- candidate links, forms, and buttons with URL query values redacted
+- `checkpoint_detected`, `captcha_detected`, `login_required_likely`,
+  `rate_limited`, and `visible_content_likely`
+- `url_resolution_needed`, `url_candidates`, and
+  `profile_or_session_likely_needed`
+- artifact state fields such as `browser_probe_screenshot_saved` and
+  `browser_probe_raw_saved`
 
-JSON output:
+Use `--no-browser-probe` to disable this diagnostic when a run must avoid any
+browser render step.
 
-```bash
-scouter https://example.com/ --json
-```
+## Artifact Safety
 
-HTML report:
+Charles stores profile values in memory only. Report/protocol JSON may record
+profile presence, transport type, header names, cookie names, and artifact status
+fields, but never cookie/header/token values.
 
-```bash
-scouter https://example.com/ --html --out report.html
-```
+`--save-raw` is required before browser-probe artifacts can be written. Without
+`--save-raw`, `browser_probe_artifacts_allowed=false` and no screenshot or raw
+HTML is written.
 
-With LLM interpretation:
+Raw HTML from browser_probe and Engage Profile Phase 2 is not saved when a
+profile/session context is present. The corresponding status fields are set to
+`browser_probe_raw_saved=false` or `raw_artifact_saved=false` with a
+`disabled_profile_or_session_context` reason.
 
-```bash
-export ANTHROPIC_API_KEY="sk-..."
-scouter https://example.com/ --llm --html --out report.html
-```
+Screenshots can contain visible page content. Browser-probe screenshots are
+saved only when `--save-raw` is explicit and no profile/session context is
+present. In profile/session contexts they are suppressed with
+`browser_probe_screenshot_saved=false` and
+`browser_probe_screenshot_save_reason=disabled_profile_or_session_context`.
 
-Generate an agent prompt (for Codex / Claude Code):
+## GitHub Safety
 
-```bash
-scouter https://example.com/ --agent-prompt --json
-```
+Fixtures and docs use synthetic domains and values only, such as
+`https://target.example`, `_gate`, `session_csrf`, `example-cookie`, and
+`example-token`. Do not commit real target domains, real cookie values, browser
+profile exports, raw HTML from private runs, or generated reports containing
+site-specific data.
 
----
-
-## What Scouter Checks
-
-**Phase 1 — Lightweight HTTP probe** (runs on every URL):
-
-| Check | What it does |
-|---|---|
-| Rendering detection | SSR, CSR, SSR_HYDRATED, SSR_PARTIAL — with confidence score |
-| Data location | HTML tables, script JSON, JSON-LD, framework hydration (Next.js, Nuxt, SvelteKit) |
-| API candidates | Hidden API endpoints with grade (A–D) + HEAD verification |
-| Bot detection | 20+ provider signatures + Unknown Mitigation fallback |
-| robots.txt | RFC 9309 compliant parsing via Protego |
-| Sitemap discovery | 15+ candidate paths, recursive index support, .xml.gz |
-| Pagination | page/offset/cursor/infinite scroll + totalCount + time estimation |
-| Official paths | Public APIs, data exports, Korean platform routing (Naver/Kakao) |
-
-**Phase 2 — Playwright browser** (only when needed: CSR, challenges, login):
-
-| Check | What it does |
-|---|---|
-| JavaScript rendering | Full browser execution, captures rendered DOM |
-| XHR/Fetch interception | Records actual API calls the page makes |
-| Challenge detection | Verifies if bot detection passes or blocks |
-| Cookie capture | Records session cookies for authenticated paths |
-
-Phase 2 runs automatically when Phase 1 detects CSR or a verification gate. If Playwright isn't needed, it's skipped — keeping diagnosis fast.
-
----
-
-## Example Output
-
-```
-======================================================================
-Crawl Scout Report
-======================================================================
-URL: https://books.toscrape.com/
-
-── Phase 1 — Lightweight ──
-- HTTP: 200 / text/html / 51,294 bytes
-- Rendering: SSR_PARTIAL (confidence 1.00)
-  · data array: html.article.product_pod (20 items)
-  · sample keys: name, price, availability
-  · total items: 1,000 (pagination needed)
-- Selectors: stable (0% random class names)
-
-── Access ──
-- robots.txt: no restrictions
-- Bot detection: none
-- Login required: no
-
-── Best Path ──
-→ requests (no JS needed)
-  Estimated: ~50 requests, ~2 min at polite delay
-  Pagination: offset-based, 20 per page
-
-── Execution Protocol ──
-  connection_test: GET https://books.toscrape.com/ → expect 200
-  collection: requests + BeautifulSoup
-  pagination: page=1..50, delay 2s
-  storage: JSON-lines, one record per product
-  verification: assert len(records) ≈ 1,000
-======================================================================
-```
-
----
-
-## The Philosophy Behind This Tool
-
-Scouter stops at the diagnosis. It tells you what the wire is made of — it doesn't cut it for you.
-
-When Scouter encounters a verification gate it can't pass, it reports `manual_review` and stops. It doesn't attempt to bypass bot detection aggressively. It doesn't generate protocols for sites that actively block automated access.
-
-This is by design. Scouter is part of a larger ecosystem built on a simple principle: **tools are neutral; intent and method draw the line.**
-
-The full philosophy is in *Isaac's Gunsmith for Digital Cowboy* — a manifesto on data access, defense, and where a toolmaker stops. (Coming soon.)
-
----
-
-## Architecture
-
-```
-URL
- │
- ▼
-Phase 1: HTTP probe (fast, lightweight)
- ├─ rendering detection
- ├─ data location + array scoring
- ├─ API candidate discovery
- ├─ bot detection (20+ signatures)
- ├─ robots.txt (RFC 9309)
- ├─ sitemap discovery
- └─ pagination analysis
- │
- ├─ SSR/static? → done
- └─ CSR/challenge? → Phase 2
-                      │
-                      ▼
-                    Phase 2: Playwright browser
-                     ├─ JS rendering
-                     ├─ XHR/Fetch interception
-                     ├─ challenge verification
-                     └─ cookie capture
-                      │
-                      ▼
-                    Merge Phase 1 + Phase 2
- │
- ▼
-Best Path recommendation
- │
- ▼
-Execution Protocol (JSON)
- │
- ▼
-Agent Prompt (optional — feed to Codex/Claude Code)
-```
-
-Each module is independent. Replace any part without breaking the rest.
-
----
-
-## Tests
-
-```bash
-cd tests
-python -m pytest test_*.py     # or run individually
-```
-
-513 tests. 9 live-site QA passes. See `artifacts/qa/` for QA reports.
-
----
-
-## Roadmap
-
-Scouter is the first tool in the Isaac's Gunsmith ecosystem:
-
-```
-Charles (Scouter) — diagnose          ✅ v0.8.1
-Arthur            — collect            🔧 next
-Pearson           — store + version    ⬜
-Susan             — verify             ⬜
-```
-
----
-
-## License
-
-MIT
-
----
-
-## Contributing
-
-Issues and PRs welcome. If Scouter misdiagnoses a site, open an issue with the URL — that's the most valuable feedback.
-
----
-
-*Built by [Isaac](https://github.com/juhyeonglee0409). UA: `CharlesSmith/0.8.1`.*

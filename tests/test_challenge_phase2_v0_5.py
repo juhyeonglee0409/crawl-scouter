@@ -43,8 +43,8 @@ def blocked_report(phase2):
     return ScoutReport(
         url="https://blocked.example/",
         timestamp="2026-06-03 00:00:00",
-        diagnostic_version="0.8.1",
-        diagnostic_ua="CharlesSmith/0.8.1",
+        diagnostic_version="0.8",
+        diagnostic_ua="CharlesSmith/0.8",
         delay_used=2.0,
         robots=RobotsResult(
             fetched=True,

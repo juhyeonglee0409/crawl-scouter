@@ -11,11 +11,13 @@ import re
 import sys
 import time
 import traceback
+from dataclasses import asdict, is_dataclass
 from pathlib import Path
-from typing import Any, Callable, NoReturn, Optional, TextIO
+from typing import Any, Callable, NoReturn, Optional, TextIO, cast
 from urllib.parse import ParseResult, urlparse
 
 from api_candidates import verify_api_candidates_head
+from browser_probe import run_browser_probe
 from detection import detect_gate
 from fetcher import Fetcher, probe_http
 from llm_layer import (
@@ -32,6 +34,8 @@ from llm_layer import (
     set_brief,
 )
 from playwright_phase2 import run_playwright_phase2, should_run_playwright_phase2
+from profile_io import BrowserProfile, load_profile
+from profile_phase2 import run_profile_phase2, should_run_profile_phase2
 from protocol_builder import build_execution_protocol
 from rendering import detect_frameworks, judge_rendering_v01
 from report_html import format_html_report
@@ -41,12 +45,14 @@ from schemas import (
     DEFAULT_DELAY,
     DEFAULT_UA,
     VERSION,
+    BoundarySignal,
     GateStatus,
     LLMConfig,
     LLMInterpretation,
     ProtocolConfig,
     RenderMode,
     ScoutReport,
+    TransportTrace,
 )
 
 APP_NAME = "CrawlScouter"
@@ -63,6 +69,7 @@ PROGRESS_LABELS = {
     "리포트 생성 중...": "preparing report          -> ready...",
     "API 후보 HEAD 검증 중...": "scouting API candidates   -> checked...",
     "Playwright 2단계 브라우저 진단 중...": "scouting browser render   -> observed...",
+    "Browser probe 진단 중...": "probing browser visibility -> observed...",
 }
 
 
@@ -171,6 +178,21 @@ def _auto_output_path(report: ScoutReport, args: Any, env: dict[str, str] | None
     return Path(output_dir) / filename
 
 
+def _collision_safe_output_path(path: Path, *, explicit: bool, force: bool) -> Path:
+    if force or not path.exists():
+        return path
+    if explicit:
+        raise FileExistsError(f"output exists; use --force to overwrite: {path}")
+    parent = path.parent
+    stem = path.stem
+    suffix = path.suffix
+    for index in range(1, 1000):
+        candidate = parent / f"{stem}_{index}{suffix}"
+        if not candidate.exists():
+            return candidate
+    raise FileExistsError(f"could not choose a unique output path near: {path}")
+
+
 def _validate_scout_inputs(url: object, ua: object, delay: object) -> tuple[str, ParseResult, Optional[float]]:
     if not isinstance(url, str) or not url.strip():
         raise ValueError("유효하지 않은 URL")
@@ -212,6 +234,13 @@ def scout(
     *,
     llm_config: Optional[LLMConfig] = None,
     protocol_config: Optional[ProtocolConfig] = None,
+    transport: str = "httpx",
+    profile: Optional[BrowserProfile] = None,
+    engage: bool = False,
+    save_raw_dir: Optional[Path] = None,
+    max_requests: Optional[int] = None,
+    max_runtime: Optional[float] = None,
+    browser_probe_enabled: bool = True,
     _llm_client: Any | None = None,
 ) -> ScoutReport:
     """v0.1 진단 전체 실행.
@@ -220,12 +249,21 @@ def scout(
               CLI에서 --json이 아닐 때 stderr 출력 콜백을 주입한다.
     """
     url, parsed, delay = _validate_scout_inputs(url, ua, delay)
+    scout_started = time.monotonic()
     host_url = f"{parsed.scheme}://{parsed.netloc}"
     target_path = parsed.path or "/"
+    profile = profile or BrowserProfile()
+    phase2_transport = profile.transport or transport or "httpx"
 
     # 임시 fetcher로 robots 먼저 (delay 결정에 필요)
     bootstrap_delay = delay if delay is not None else DEFAULT_DELAY
-    fetcher = Fetcher(ua=ua, delay=bootstrap_delay)
+    fetcher = Fetcher(
+        ua=ua,
+        delay=bootstrap_delay,
+        transport="httpx",
+        max_requests=max_requests,
+        max_runtime_seconds=max_runtime,
+    )
     try:
         progress("robots.txt 가져오는 중...")
         robots = fetch_robots(fetcher, host_url, ua, target_path)
@@ -254,6 +292,35 @@ def scout(
 
         # [머지] pro signals — API 등급화·GraphQL·페이지네이션·시간환산 (§3.5/§3.6)
         extra: dict[str, Any] = {}
+        extra["boundary_signals"] = []
+        extra["transport_trace"] = [
+            TransportTrace(
+                phase="phase1",
+                transport="httpx",
+                status_code=http.status_code,
+                title=http.title,
+                content_type=http.content_type,
+                bytes=http.content_length,
+                checkpoint_detected=block.access_restricted,
+                detail="default transport",
+            )
+        ]
+        if profile.summary.provided:
+            extra["profile_summary"] = profile.summary
+        phase1_boundary = (
+            http.status_code == 429 or block.access_restricted or rendering.value == RenderMode.VERIFICATION_GATE.value
+        )
+        if phase1_boundary:
+            extra["boundary_signals"].append(
+                BoundarySignal(
+                    source="http",
+                    signal=f"http_{http.status_code}" if http.status_code else "access_gate",
+                    severity="grey",
+                    action="recorded",
+                    detail="Phase 1 observed an access boundary with default transport",
+                    target=url,
+                )
+            )
 
         # §3.3 제공자 식별 결과 저장 (리포트 표시용)
         if block.provider or block.is_unknown_mitigation:
@@ -272,7 +339,7 @@ def scout(
             extra["encoding"] = _sp.diagnose_encoding(html or "", http.encoding)
             extra["official_paths"] = _sp.detect_official_paths(html or "", url)
         except Exception:
-            extra = {}
+            pass
 
         # §3.5 HEAD 검증 — A/B급 API 후보 실제 확인
         if extra.get("api_grades"):
@@ -297,7 +364,91 @@ def scout(
                 break
 
         # v0.4/v0.5 Playwright 2단계 — CSR/CSR_SUSPECTED/challenge이면 자동 실행.
-        if should_run_playwright_phase2(rendering):
+        profile_phase2 = None
+        profile_phase2_requested = phase1_boundary and should_run_profile_phase2(phase2_transport, profile, engage)
+        remaining_requests = None if max_requests is None else max_requests - fetcher.requests_made
+        remaining_runtime = None if max_runtime is None else max_runtime - (time.monotonic() - scout_started)
+        budget_exhausted = (remaining_requests is not None and remaining_requests <= 0) or (
+            remaining_runtime is not None and remaining_runtime <= 0
+        )
+        if profile_phase2_requested and budget_exhausted:
+            extra["gate_status"] = "budget_exceeded"
+            extra["boundary_signals"].append(
+                BoundarySignal(
+                    source="budget",
+                    signal="request_or_runtime_budget_exceeded",
+                    severity="black",
+                    action="stopped",
+                    detail="Engage Phase 2 was not attempted because the request/runtime budget was exhausted",
+                    target=url,
+                )
+            )
+        elif profile_phase2_requested:
+            progress("Profile 2단계 transport 진단 중...")
+            profile_phase2 = run_profile_phase2(
+                url,
+                ua=ua,
+                delay=effective_delay,
+                trigger=rendering.value,
+                transport=phase2_transport,
+                profile=profile,
+                save_raw_dir=save_raw_dir,
+                max_requests=remaining_requests,
+                max_runtime=remaining_runtime,
+            )
+            extra["phase2_profile"] = profile_phase2
+            extra["profile_summary"] = profile.summary
+            extra["transport_trace"].append(
+                TransportTrace(
+                    phase="phase2",
+                    transport=phase2_transport,
+                    status_code=profile_phase2.status_code,
+                    title=profile_phase2.rendered_title,
+                    content_type=profile_phase2.rendered_content_type,
+                    bytes=profile_phase2.rendered_html_length,
+                    checkpoint_detected=not profile_phase2.checkpoint_cleared,
+                    detail="profile transport",
+                )
+            )
+            if profile_phase2.checkpoint_cleared:
+                extra["gate_status"] = "profile_cleared"
+                extra["boundary_signals"].append(
+                    BoundarySignal(
+                        source="transport",
+                        signal="profile_transport_cleared",
+                        severity="info",
+                        action="proceeded",
+                        detail=f"{phase2_transport} reached actual HTML with provided profile",
+                        target=url,
+                    )
+                )
+            else:
+                extra["gate_status"] = profile_phase2.gate_status or GateStatus.RESTRICTED.value
+                extra["boundary_signals"].append(
+                    BoundarySignal(
+                        source="transport",
+                        signal="profile_transport_failed",
+                        severity="grey",
+                        action="recorded",
+                        detail=profile_phase2.error or "profile transport did not clear access boundary",
+                        target=url,
+                    )
+                )
+            if profile_phase2.rsc_payload_candidates:
+                extra["rsc_payload_candidates"] = profile_phase2.rsc_payload_candidates
+                extra["data_candidates"] = {
+                    "next_rsc": {
+                        "push_count": profile_phase2.rsc_push_count,
+                        "payload_candidates": profile_phase2.rsc_payload_candidates,
+                    },
+                    "api_candidates": [],
+                }
+
+        if profile_phase2 and profile_phase2.checkpoint_cleared:
+            pass
+        elif profile_phase2:
+            extra["gate_status"] = profile_phase2.gate_status or GateStatus.RESTRICTED.value
+        elif should_run_playwright_phase2(rendering):
             progress("Playwright 2단계 브라우저 진단 중...")
             phase2 = run_playwright_phase2(
                 url,
@@ -328,6 +479,32 @@ def scout(
         )
         _attach_llm_interpretation(report, llm_config, _llm_client)
         _attach_protocol(report, protocol_config)
+        if browser_probe_enabled and _should_run_browser_probe(report, profile):
+            progress("Browser probe 진단 중...")
+            remaining_runtime = None if max_runtime is None else max_runtime - (time.monotonic() - scout_started)
+            if remaining_runtime is not None and remaining_runtime <= 0:
+                extra["browser_probe"] = {
+                    "attempted": False,
+                    "ok": False,
+                    "target_url": url,
+                    "error": "budget_exceeded_before_browser_probe",
+                }
+            else:
+                probe_timeout = 12_000
+                if remaining_runtime is not None:
+                    probe_timeout = max(1_000, min(probe_timeout, int(remaining_runtime * 1000)))
+                extra["browser_probe"] = run_browser_probe(
+                    url,
+                    ua=ua,
+                    timeout_ms=probe_timeout,
+                    artifact_dir=save_raw_dir,
+                    save_artifacts=save_raw_dir is not None,
+                    profile_or_session_used=profile.summary.provided,
+                    chrome_executable=profile.chrome_executable,
+                    chrome_user_data_dir=Path(profile.user_data_dir) if profile.user_data_dir else None,
+                    chrome_profile_directory=profile.profile_directory,
+                )
+            _attach_protocol(report, protocol_config)
         return report
     finally:
         fetcher.close()
@@ -339,6 +516,17 @@ def _attach_protocol(
 ) -> None:
     config = protocol_config or ProtocolConfig()
     report.protocol = build_execution_protocol(report, config)
+
+
+def _should_run_browser_probe(report: ScoutReport, profile: Optional[BrowserProfile] = None) -> bool:
+    protocol = report.protocol
+    if protocol is None:
+        return False
+    if (report.extra_signals or {}).get("browser_probe"):
+        return False
+    if profile and profile.summary.provided and profile.transport == "chrome_profile":
+        return True
+    return protocol.best_path == "manual_review" or protocol.pre_check.gate_status == GateStatus.RESTRICTED.value
 
 
 def _attach_llm_interpretation(
@@ -442,20 +630,40 @@ def report_to_json(r: ScoutReport) -> dict:
             out_text = out_text.replace(old, new)
         return out_text
 
-    def public_json(value):
+    def preserves_identifier_strings(key: object) -> bool:
+        if not isinstance(key, str):
+            return False
+        low = key.lower()
+        return (
+            low == "url"
+            or low.endswith("_url")
+            or low in {"target", "raw_artifact", "path", "redirect_chain"}
+            or low.endswith("_path")
+        )
+
+    def public_json(value: Any, *, parent_key: object = None, preserve_strings: bool = False) -> Any:
+        if hasattr(value, "to_dict") and callable(value.to_dict):
+            return public_json(value.to_dict(), parent_key=parent_key, preserve_strings=preserve_strings)
+        if is_dataclass(value):
+            return public_json(asdict(cast(Any, value)), parent_key=parent_key, preserve_strings=preserve_strings)
         key_renames = {
             "challenge_passed": "verification_passed",
             "challenge_reason": "verification_reason",
         }
         if isinstance(value, dict):
-            return {
-                key_renames.get(k, public_text(k) if isinstance(k, str) else k): public_json(v)
-                for k, v in value.items()
-            }
+            out = {}
+            for k, v in value.items():
+                public_key = key_renames.get(k, public_text(k) if isinstance(k, str) else k)
+                out[public_key] = public_json(
+                    v,
+                    parent_key=public_key,
+                    preserve_strings=preserve_strings or preserves_identifier_strings(k),
+                )
+            return out
         if isinstance(value, list):
-            return [public_json(v) for v in value]
+            return [public_json(v, parent_key=parent_key, preserve_strings=preserve_strings) for v in value]
         if isinstance(value, str):
-            return public_text(value)
+            return value if preserve_strings else public_text(value)
         return value
 
     out = {
@@ -505,6 +713,15 @@ def report_to_json(r: ScoutReport) -> dict:
     phase2 = (r.extra_signals or {}).get("phase2")
     if phase2:
         out["phase2"] = phase2.to_dict()
+    phase2_profile = (r.extra_signals or {}).get("phase2_profile")
+    if phase2_profile:
+        out["phase2_profile"] = public_json(phase2_profile)
+    browser_probe = (r.extra_signals or {}).get("browser_probe")
+    if browser_probe:
+        out["browser_probe"] = public_json(browser_probe)
+    for key in ("boundary_signals", "transport_trace", "profile_summary", "data_candidates"):
+        if key in (r.extra_signals or {}):
+            out[key] = public_json((r.extra_signals or {}).get(key))
     gate_status = (r.extra_signals or {}).get("gate_status")
     if gate_status is not None:
         out["gate_status"] = gate_status
@@ -532,6 +749,13 @@ def main():
     fmt.add_argument("--html", action="store_true", help="HTML 리포트 출력")
     ap.add_argument("--out", help="리포트를 파일로 직접 저장 (UTF-8)")
     ap.add_argument("--out-dir", help=f"자동 저장 폴더 ({OUTPUT_DIR_ENV}보다 우선)")
+    ap.add_argument("--transport", choices=["httpx", "curl_cffi", "playwright"], default="httpx")
+    ap.add_argument("--profile", help="browser profile JSON for Engage Phase 2")
+    ap.add_argument("--save-raw", action="store_true", help="save raw HTML snapshots when available")
+    ap.add_argument("--max-requests", type=int, default=None, help="request budget")
+    ap.add_argument("--max-runtime", type=float, default=None, help="runtime budget in seconds")
+    ap.add_argument("--engage", action="store_true", help="run profile/transport Engage Phase 2 when possible")
+    ap.add_argument("--force", action="store_true", help="overwrite an explicit --out path if it already exists")
     ap.add_argument("--llm", action="store_true", help="LLM 해석 레이어 활성화")
     ap.add_argument(
         "--llm-model", default="claude-sonnet-4-20250514", help="LLM 모델명 (기본: claude-sonnet-4-20250514)"
@@ -541,6 +765,20 @@ def main():
         "--protocol", dest="protocol", action="store_true", default=True, help="실행 프로토콜 생성 (기본: 켜짐)"
     )
     proto.add_argument("--no-protocol", dest="protocol", action="store_false", help="실행 프로토콜 생성 끄기")
+    probe = ap.add_mutually_exclusive_group()
+    probe.add_argument(
+        "--browser-probe",
+        dest="browser_probe",
+        action="store_true",
+        default=True,
+        help="manual_review/restricted 프로토콜에서 bounded browser probe 실행 (기본: 켜짐)",
+    )
+    probe.add_argument(
+        "--no-browser-probe",
+        dest="browser_probe",
+        action="store_false",
+        help="manual_review/restricted 프로토콜의 browser probe 실행 끄기",
+    )
     ap.add_argument("--agent-prompt", action="store_true", help="프로토콜 JSON을 포함한 코딩 에이전트용 프롬프트 포함")
     ap.add_argument("--verbose", action="store_true", help="디버그 로그")
     args = ap.parse_args()
@@ -564,6 +802,11 @@ def main():
         if not args.json:
             _print_cli_intro()
 
+        profile = load_profile(args.profile)
+        transport = profile.transport or args.transport
+        raw_dir = None
+        if args.save_raw:
+            raw_dir = Path(args.out_dir) if args.out_dir else (Path(args.out).parent if args.out else Path("run_output"))
         llm_config = LLMConfig(enabled=True, model=args.llm_model) if args.llm else None
         protocol_config = ProtocolConfig(
             enabled=args.protocol,
@@ -576,6 +819,13 @@ def main():
             progress=progress,
             llm_config=llm_config,
             protocol_config=protocol_config,
+            transport=transport,
+            profile=profile,
+            engage=args.engage,
+            save_raw_dir=raw_dir,
+            max_requests=args.max_requests,
+            max_runtime=args.max_runtime,
+            browser_probe_enabled=args.browser_probe,
         )
         phase2_note = _phase2_playwright_note(report)
         if phase2_note:
@@ -587,7 +837,12 @@ def main():
             _print_cli_error(f"Error: 진단 실패: {e}", verbose=args.verbose)
         sys.exit(1)
     except ModuleNotFoundError as e:
-        if e.name in {"httpx", "protego", "selectolax", "brotli", "zstandard"}:
+        if e.name == "curl_cffi":
+            _print_cli_error(
+                "Error: curl_cffi transport requested but package is not installed",
+                verbose=args.verbose,
+            )
+        elif e.name in {"httpx", "protego", "selectolax", "brotli", "zstandard"}:
             _print_cli_error(
                 "Error: 필수 패키지 누락. pip install -r requirements.txt",
                 verbose=args.verbose,
@@ -614,6 +869,11 @@ def main():
 
     out_path = _auto_output_path(report, args)
     if out_path:
+        try:
+            out_path = _collision_safe_output_path(out_path, explicit=bool(args.out), force=args.force)
+        except FileExistsError as e:
+            _print_cli_error(f"Error: {e}", verbose=args.verbose)
+            sys.exit(1)
         if out_path.parent and str(out_path.parent) != ".":
             out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(rendered, encoding="utf-8")

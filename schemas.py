@@ -6,7 +6,9 @@ from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Any, Optional
 
-VERSION = "0.8.1"
+from api_body_summary import redact_url_secrets
+
+VERSION = "0.10.1"
 DEFAULT_UA = f"CharlesSmith/{VERSION}"
 TIMEOUT = 15.0
 RETRIES = 2
@@ -61,6 +63,7 @@ class GateStatus(str, Enum):
 class BestPath(str, Enum):
     API_DIRECT = "api_direct"
     REQUESTS = "requests"
+    RSC_PAYLOAD = "rsc_payload"
     SITEMAP_FIRST = "sitemap_first"
     PLAYWRIGHT = "playwright"
     MANUAL_REVIEW = "manual_review"
@@ -224,6 +227,72 @@ class ExecutionProtocol:
     verification: Optional[ProtocolVerification]
     agent_prompt: Optional[str]
     notes: list[str]
+    transport: str = "httpx"
+    profile_required: bool = False
+    profile_summary: Optional["ProfileSummary"] = None
+    rsc_payload_candidates: list["RscPayloadCandidate"] = field(default_factory=list)
+    diagnostic_findings: dict[str, Any] = field(default_factory=dict)
+    recovery_plan: list[dict[str, Any]] = field(default_factory=list)
+    url_resolution_needed: bool = False
+    profile_or_session_likely_needed: bool = False
+    arthur_inspect_recommended: bool = True
+    browser_probe: Optional[dict[str, Any]] = None
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class BoundarySignal:
+    source: str
+    signal: str
+    severity: str
+    action: str
+    detail: str = ""
+    target: Optional[str] = None
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class ProfileSummary:
+    provided: bool = False
+    type: str = "none"
+    status: str = "not_provided"
+    transport: Optional[str] = None
+    header_names: list[str] = field(default_factory=list)
+    cookie_names: list[str] = field(default_factory=list)
+    user_agent_provided: bool = False
+    secret_values_logged: bool = False
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class TransportTrace:
+    phase: str
+    transport: str
+    status_code: Optional[int] = None
+    title: Optional[str] = None
+    content_type: Optional[str] = None
+    bytes: Optional[int] = None
+    checkpoint_detected: Optional[bool] = None
+    detail: str = ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class RscPayloadCandidate:
+    index: int
+    rows: int
+    keys: list[str]
+    types: list[str]
+    classification: str
+    source: str = "next_rsc"
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -386,9 +455,11 @@ class BrowserApiObservation:
     reason: str = "브라우저 XHR/fetch 실제 호출"
     error: Optional[str] = None
 
+    body_summary: Optional[dict[str, Any]] = None
+
     def to_dict(self) -> dict:
-        return {
-            "url": self.url,
+        out = {
+            "url": redact_url_secrets(self.url),
             "method": self.method,
             "resource_type": self.resource_type,
             "status": self.status,
@@ -397,6 +468,9 @@ class BrowserApiObservation:
             "reason": self.reason,
             "error": self.error,
         }
+        if self.body_summary is not None:
+            out["body_summary"] = self.body_summary
+        return out
 
 
 @dataclass
@@ -468,6 +542,64 @@ class PlaywrightPhase2Result:
             "challenge_passed": self.challenge_passed,
             "challenge_reason": self.challenge_reason,
             "gate_status": self.gate_status,
+        }
+
+
+@dataclass
+class ProfilePhase2Result:
+    attempted: bool
+    trigger: str
+    transport: str
+    profile_used: bool
+    ok: bool
+    checkpoint_cleared: bool = False
+    error: Optional[str] = None
+    elapsed_ms: Optional[int] = None
+    status_code: Optional[int] = None
+    rendered_url: Optional[str] = None
+    rendered_html_length: Optional[int] = None
+    rendered_title: Optional[str] = None
+    rendered_content_type: Optional[str] = None
+    gate_status: Optional[str] = None
+    rendered_frameworks: list[FrameworkDetection] = field(default_factory=list)
+    rendered_judgment: Optional[Judgment] = None
+    rsc_push_count: int = 0
+    rsc_payload_candidates: list[RscPayloadCandidate] = field(default_factory=list)
+    raw_artifact: Optional[str] = None
+    raw_artifact_saved: bool = False
+    raw_artifact_save_reason: Optional[str] = None
+
+    def to_dict(self) -> dict:
+        return {
+            "attempted": self.attempted,
+            "trigger": self.trigger,
+            "transport": self.transport,
+            "profile_used": self.profile_used,
+            "ok": self.ok,
+            "checkpoint_cleared": self.checkpoint_cleared,
+            "error": self.error,
+            "elapsed_ms": self.elapsed_ms,
+            "status_code": self.status_code,
+            "rendered_url": self.rendered_url,
+            "rendered_html_length": self.rendered_html_length,
+            "rendered_title": self.rendered_title,
+            "rendered_content_type": self.rendered_content_type,
+            "gate_status": self.gate_status,
+            "rendered_frameworks": [
+                {
+                    "location": fw.location.value,
+                    "label": fw.label,
+                    "strength": fw.strength,
+                    "match_count": fw.match_count,
+                }
+                for fw in self.rendered_frameworks
+            ],
+            "rendered_judgment": (self.rendered_judgment.to_dict() if self.rendered_judgment is not None else None),
+            "rsc_push_count": self.rsc_push_count,
+            "rsc_payload_candidates": [item.to_dict() for item in self.rsc_payload_candidates],
+            "raw_artifact": self.raw_artifact,
+            "raw_artifact_saved": self.raw_artifact_saved,
+            "raw_artifact_save_reason": self.raw_artifact_save_reason,
         }
 
 

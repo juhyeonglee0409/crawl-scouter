@@ -71,7 +71,7 @@ version_run = subprocess.run(
 )
 check(
     "--version 출력",
-    version_run.returncode == 0 and version_run.stdout.strip() == "CrawlScouter 0.8.1 (CharlesSmith)",
+    version_run.returncode == 0 and version_run.stdout.strip() == "CrawlScouter 0.10.1 (CharlesSmith)",
     version_run.stdout + version_run.stderr,
 )
 
@@ -152,7 +152,7 @@ def run_patched_main(argv):
         if progress:
             progress("robots.txt 가져오는 중...")
         return SimpleNamespace(
-            url="https://viewership.softc.one/",
+            url="https://target.example/",
             timestamp="2026-06-04 03:13:15",
             extra_signals={},
         )
@@ -203,14 +203,14 @@ check("progress sitemap 매핑", _progress_label("sitemap 후보 확인 중...")
 check("progress report 매핑", _progress_label("리포트 생성 중...") == "preparing report          -> ready...")
 
 print("\n=== CLI 자동 저장 경로 ===")
-fake_report = SimpleNamespace(url="https://viewership.softc.one/path?q=1", timestamp="2026-06-04 03:13:15")
+fake_report = SimpleNamespace(url="https://target.example/path?q=1", timestamp="2026-06-04 03:13:15")
 env_path = _auto_output_path(
     fake_report, SimpleNamespace(json=False, html=True, out=None, out_dir=None), {OUTPUT_DIR_ENV: "env_out"}
 )
 check(
     "SCOUTER_OUTPUT_DIR HTML 파일명",
-    str(env_path).endswith("env_out\\viewership_softc_one_20260604_031315.html")
-    or str(env_path).endswith("env_out/viewership_softc_one_20260604_031315.html"),
+    str(env_path).endswith("env_out\\target_example_20260604_031315.html")
+    or str(env_path).endswith("env_out/target_example_20260604_031315.html"),
     str(env_path),
 )
 dir_path = _auto_output_path(
@@ -220,8 +220,8 @@ dir_path = _auto_output_path(
 )
 check(
     "--out-dir이 환경변수보다 우선",
-    str(dir_path).endswith("cli_out\\viewership_softc_one_20260604_031315.json")
-    or str(dir_path).endswith("cli_out/viewership_softc_one_20260604_031315.json"),
+    str(dir_path).endswith("cli_out\\target_example_20260604_031315.json")
+    or str(dir_path).endswith("cli_out/target_example_20260604_031315.json"),
     str(dir_path),
 )
 explicit_path = _auto_output_path(
@@ -235,13 +235,13 @@ with tempfile.TemporaryDirectory() as tmp:
     old_env = os.environ.get(OUTPUT_DIR_ENV)
     os.environ[OUTPUT_DIR_ENV] = tmp
     try:
-        stdout_html, stderr_html = run_patched_main(["https://viewership.softc.one/", "--html"])
+        stdout_html, stderr_html = run_patched_main(["https://target.example/", "--html"])
     finally:
         if old_env is None:
             os.environ.pop(OUTPUT_DIR_ENV, None)
         else:
             os.environ[OUTPUT_DIR_ENV] = old_env
-    expected = os.path.join(tmp, "viewership_softc_one_20260604_031315.html")
+    expected = os.path.join(tmp, "target_example_20260604_031315.html")
     check("환경변수 자동 저장은 stdout 미출력", stdout_html == "", stdout_html)
     check("환경변수 자동 저장 파일 생성", os.path.exists(expected), expected)
     if os.path.exists(expected):
@@ -253,14 +253,14 @@ with tempfile.TemporaryDirectory() as env_tmp, tempfile.TemporaryDirectory() as 
     os.environ[OUTPUT_DIR_ENV] = env_tmp
     try:
         stdout_auto_json, stderr_auto_json = run_patched_main(
-            ["https://viewership.softc.one/", "--json", "--out-dir", cli_tmp]
+            ["https://target.example/", "--json", "--out-dir", cli_tmp]
         )
     finally:
         if old_env is None:
             os.environ.pop(OUTPUT_DIR_ENV, None)
         else:
             os.environ[OUTPUT_DIR_ENV] = old_env
-    expected_json = os.path.join(cli_tmp, "viewership_softc_one_20260604_031315.json")
+    expected_json = os.path.join(cli_tmp, "target_example_20260604_031315.json")
     check("--out-dir JSON 자동 저장은 stdout 미출력", stdout_auto_json == "", stdout_auto_json)
     check("--out-dir JSON 파일 생성", os.path.exists(expected_json), expected_json)
     check("--out-dir JSON 완료 메시지", expected_json in stderr_auto_json, stderr_auto_json)

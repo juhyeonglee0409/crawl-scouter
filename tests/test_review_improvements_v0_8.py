@@ -109,8 +109,8 @@ def base_report(**overrides):
 
 
 print("\n=== 1) Version and packaging consistency ===")
-check("VERSION is 0.8.1", VERSION == "0.8.1", VERSION)
-check("DEFAULT_UA keeps Charles Smith persona with current version", DEFAULT_UA == "CharlesSmith/0.8.1", DEFAULT_UA)
+check("VERSION is 0.10.1", VERSION == "0.10.1", VERSION)
+check("DEFAULT_UA keeps Charles Smith persona with current version", DEFAULT_UA == "CharlesSmith/0.10.1", DEFAULT_UA)
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 help_run = subprocess.run(
@@ -119,13 +119,14 @@ help_run = subprocess.run(
     text=True,
     encoding="utf-8",
 )
-check("CLI help shows v0.8.1", help_run.returncode == 0 and "Crawl Scout Diagnostic v0.8.1" in help_run.stdout)
+check("CLI help shows v0.10.1", help_run.returncode == 0 and "Crawl Scout Diagnostic v0.10.1" in help_run.stdout)
 
-requirements = open(os.path.join(root, "requirements.txt"), encoding="utf-8").read()
-requirements_llm = open(os.path.join(root, "requirements-llm.txt"), encoding="utf-8").read()
-check("anthropic is optional LLM dependency", "anthropic" not in requirements and "anthropic" in requirements_llm)
 with open(os.path.join(root, "pyproject.toml"), "rb") as f:
     pyproject = tomllib.load(f)
+deps = pyproject["project"]["dependencies"]
+optional = pyproject["project"]["optional-dependencies"]
+check("anthropic is optional LLM dependency", "anthropic" not in deps and "anthropic" in optional["llm"])
+check("curl_cffi is optional transport dependency", "curl_cffi" in optional["curl_cffi"])
 dev_deps = pyproject["project"]["optional-dependencies"]["dev"]
 check("mypy is registered as dev dependency", "mypy" in dev_deps)
 check("mypy checks source modules", "scouter.py" in pyproject["tool"]["mypy"]["files"])
@@ -299,6 +300,7 @@ check("HTML protocol summary exposes wait condition", "wait_for_selector" in htm
 
 print("\n=== 5) Manual review and robots wording ===")
 manual_report = base_report(
+    url="https://target.example/",
     status=429,
     title="Security Checkpoint",
     rendering=Judgment(RenderMode.VERIFICATION_GATE.value, 1.0, [Evidence("verification gate", STRONG, "required")]),
@@ -318,6 +320,17 @@ check(
     "manual_review notes include checklist",
     manual_protocol.best_path == BestPath.MANUAL_REVIEW.value
     and sum(1 for note in manual_protocol.notes if note.startswith("manual_review_checklist:")) >= 3,
+)
+check("manual_review emits recovery plan", len(manual_protocol.recovery_plan) >= 3, manual_protocol.recovery_plan)
+check("manual_review broad URL requests resolution", manual_protocol.url_resolution_needed is True)
+check("manual_review restricted gate marks profile/session likely", manual_protocol.profile_or_session_likely_needed is True)
+check("manual_review does not recommend Arthur inspect", manual_protocol.arthur_inspect_recommended is False)
+check(
+    "manual_review JSON exposes recovery controls",
+    manual_protocol.to_dict()["recovery_plan"]
+    and manual_protocol.to_dict()["url_resolution_needed"] is True
+    and manual_protocol.to_dict()["profile_or_session_likely_needed"] is True
+    and manual_protocol.to_dict()["arthur_inspect_recommended"] is False,
 )
 
 robots_404_report = base_report(

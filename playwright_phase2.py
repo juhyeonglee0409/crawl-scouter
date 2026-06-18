@@ -7,6 +7,13 @@ import time
 from typing import Any, Optional
 from urllib.parse import urlparse
 
+from api_body_summary import (
+    MAX_JSON_BODY_BYTES,
+    is_allowed_json_api_scope,
+    is_json_content_type,
+    redact_url_secrets,
+    summarize_json_response_body,
+)
 from fetcher import META_DESC_RE, TITLE_RE
 from rendering import analyze_html_content_profile, detect_frameworks, judge_rendering_v01
 from schemas import (
@@ -285,13 +292,37 @@ def run_playwright_phase2(
                 if request.resource_type not in ("xhr", "fetch"):
                     return
                 headers = response.headers
+                content_type = headers.get("content-type")
+                body_summary = None
+                if is_json_content_type(content_type) and is_allowed_json_api_scope(response.url, url):
+                    try:
+                        body_summary = summarize_json_response_body(
+                            url=response.url,
+                            target_url=url,
+                            status=response.status,
+                            resource_type=request.resource_type,
+                            content_type=content_type,
+                            headers=headers,
+                            body=response.body(),
+                            max_bytes=MAX_JSON_BODY_BYTES,
+                        )
+                    except Exception as exc:
+                        body_summary = {
+                            "captured": False,
+                            "parse_status": "capture_error",
+                            "reason": f"{type(exc).__name__}: {exc}",
+                            "byte_length": None,
+                            "max_bytes": MAX_JSON_BODY_BYTES,
+                            "url": redact_url_secrets(response.url),
+                        }
                 observed.append(
                     BrowserApiObservation(
-                        url=response.url,
+                        url=redact_url_secrets(response.url),
                         method=request.method,
                         resource_type=request.resource_type,
                         status=response.status,
-                        content_type=headers.get("content-type"),
+                        content_type=content_type,
+                        body_summary=body_summary,
                     )
                 )
 
@@ -300,7 +331,7 @@ def run_playwright_phase2(
                     return
                 observed.append(
                     BrowserApiObservation(
-                        url=request.url,
+                        url=redact_url_secrets(request.url),
                         method=request.method,
                         resource_type=request.resource_type,
                         status=None,

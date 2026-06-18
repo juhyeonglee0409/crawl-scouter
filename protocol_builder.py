@@ -9,6 +9,12 @@ import time
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
+from api_body_summary import (
+    body_summary_contextual_only,
+    body_summary_supports_profile_intent,
+    is_allowed_json_api_scope,
+    redact_url_secrets,
+)
 from schemas import (
     BestPath,
     ExecutionProtocol,
@@ -75,12 +81,22 @@ def build_execution_protocol(
             verification=None,
             agent_prompt=None,
             notes=notes,
+            transport=_protocol_transport(report),
+            profile_required=_profile_required(report),
+            profile_summary=_profile_summary(report),
+            rsc_payload_candidates=_rsc_payload_candidates(report),
+            diagnostic_findings=_diagnostic_findings(report, best_path),
+            recovery_plan=_recovery_plan(report, pre_check, best_path),
+            url_resolution_needed=_url_resolution_needed(report),
+            profile_or_session_likely_needed=_profile_or_session_likely_needed(report, pre_check),
+            arthur_inspect_recommended=False,
+            browser_probe=_browser_probe(report),
         )
         if config.agent_prompt_enabled:
             protocol.agent_prompt = _agent_prompt(protocol)
         return protocol
 
-    fields = _fields(report)
+    fields = _fields(report, best_path)
     pagination = _pagination(report, notes, best_path)
     retry = ProtocolRetry(
         max_retries=3,
@@ -99,7 +115,7 @@ def build_execution_protocol(
         retry=retry,
         estimated_items=estimated_items,
         estimated_time=_estimated_time(report, pagination),
-        sample_record_hint=_sample_record_hint(report, fields),
+        sample_record_hint=_sample_record_hint(report, fields, best_path),
         json_path_hints=_json_path_hints(report, best_path),
         selector_hints=selector_hints,
         wait_condition=_wait_condition(report, best_path, selector_hints),
@@ -129,6 +145,16 @@ def build_execution_protocol(
         verification=verification,
         agent_prompt=None,
         notes=notes,
+        transport=_protocol_transport(report),
+        profile_required=_profile_required(report),
+        profile_summary=_profile_summary(report),
+        rsc_payload_candidates=_rsc_payload_candidates(report),
+        diagnostic_findings=_diagnostic_findings(report, best_path),
+        recovery_plan=_recovery_plan(report, pre_check, best_path),
+        url_resolution_needed=_url_resolution_needed(report),
+        profile_or_session_likely_needed=_profile_or_session_likely_needed(report, pre_check),
+        arthur_inspect_recommended=pre_check.risk_level != "restricted",
+        browser_probe=_browser_probe(report),
     )
     if config.agent_prompt_enabled:
         protocol.agent_prompt = _agent_prompt(protocol)
@@ -142,6 +168,15 @@ def choose_best_path(report: ScoutReport) -> str:
 def choose_best_path_with_trace(report: ScoutReport) -> tuple[str, list[str]]:
     trace: list[str] = []
     phase2 = _phase2(report)
+    profile_phase2 = _profile_phase2(report)
+    if _profile_phase2_cleared(report):
+        trace.append("Profile Phase 2 reached actual HTML")
+        if _rsc_payload_candidates(report):
+            trace.append("Next.js RSC payload candidates found")
+            return BestPath.RSC_PAYLOAD.value, trace
+        best_path, reason = _profile_phase2_fallback_path(profile_phase2)
+        trace.append(reason)
+        return best_path, trace
     if report.rendering_judgment.value == RenderMode.VERIFICATION_GATE.value:
         trace.append("Phase 1 rendering=verification_gate")
         gate_status = getattr(phase2, "gate_status", None) if phase2 else None
@@ -174,9 +209,9 @@ def choose_best_path_with_trace(report: ScoutReport) -> tuple[str, list[str]]:
         phase2.rendered_judgment.value if phase2 and getattr(phase2, "ok", False) and phase2.rendered_judgment else ""
     )
     if (
-        value.startswith("SSR_")
+        value.lower().startswith("ssr_")
         or value == RenderMode.STATIC_HTML.value
-        or rendered.startswith("SSR_")
+        or rendered.lower().startswith("ssr_")
         or rendered == RenderMode.STATIC_HTML.value
     ):
         trace.append(f"rendering={value}")
@@ -244,6 +279,8 @@ def _connection_test(report: ScoutReport, best_path: str) -> ProtocolConnectionT
         hint = "sitemap URL 목록을 추출하고 각 상세 URL을 재진단합니다."
     elif best_path == BestPath.PLAYWRIGHT.value:
         hint = "Playwright로 렌더링 후 DOM과 XHR/fetch를 확인합니다."
+    if best_path == BestPath.RSC_PAYLOAD.value:
+        hint = "HTML response contains Next.js RSC payload candidates; extract self.__next_f.push payload arrays."
     return ProtocolConnectionTest(
         method="GET",
         url=_absolute_url(url, report.url),
@@ -255,6 +292,9 @@ def _connection_test(report: ScoutReport, best_path: str) -> ProtocolConnectionT
 
 
 def _pagination(report: ScoutReport, notes: list[str], best_path: str) -> ProtocolPagination:
+    if best_path == BestPath.RSC_PAYLOAD.value:
+        total = sum(getattr(item, "rows", 0) for item in _rsc_payload_candidates(report))
+        return ProtocolPagination("none", "next_rsc_payload_indexes", total or None, total or None, 1 if total else None)
     if best_path == BestPath.SITEMAP_FIRST.value:
         return ProtocolPagination("none", "sitemap URL list", None, None, None)
 
@@ -317,6 +357,131 @@ def _base_notes(report: ScoutReport, best_path: str) -> list[str]:
     return notes
 
 
+def _recovery_plan(report: ScoutReport, pre_check: ProtocolPreCheck, best_path: str) -> list[dict[str, Any]]:
+    if best_path != BestPath.MANUAL_REVIEW.value and pre_check.risk_level != "restricted":
+        return []
+
+    plan: list[dict[str, Any]] = []
+    browser_probe = _browser_probe(report)
+    boundary_signals = [
+        str(_get(item, "signal") or "")
+        for item in (report.extra_signals or {}).get("boundary_signals", [])
+        if _get(item, "signal")
+    ]
+    if not boundary_signals and report.robots.status_code == 429:
+        boundary_signals.append("http_429")
+
+    plan.append(
+        {
+            "action": "manual_browser_access_check",
+            "required": True,
+            "reason": f"best_path={best_path}; gate_status={pre_check.gate_status}; risk_level={pre_check.risk_level}",
+            "record": [
+                "normal_browser_visible",
+                "login_or_session_required",
+                "checkpoint_captcha_or_429_present",
+                "approved_profile_or_session_available",
+            ],
+        }
+    )
+    if browser_probe:
+        plan.append(
+            {
+                "action": "review_browser_probe",
+                "required": True,
+                "reason": "bounded browser probe recorded visibility/access signals without bypassing gates",
+                "record": [
+                    "visible_content_likely",
+                    "checkpoint_detected",
+                    "captcha_detected",
+                    "login_required_likely",
+                    "rate_limited",
+                    "url_candidates",
+                    "screenshot_artifact",
+                    "raw_artifact",
+                ],
+                "summary": {
+                    "visible_content_likely": bool(_get(browser_probe, "visible_content_likely")),
+                    "checkpoint_detected": bool(_get(browser_probe, "checkpoint_detected")),
+                    "captcha_detected": bool(_get(browser_probe, "captcha_detected")),
+                    "login_required_likely": bool(_get(browser_probe, "login_required_likely")),
+                    "rate_limited": bool(_get(browser_probe, "rate_limited")),
+                    "url_candidate_count": len(_get(browser_probe, "url_candidates") or []),
+                },
+            }
+        )
+    if boundary_signals:
+        plan.append(
+            {
+                "action": "respect_boundary_and_retry_policy",
+                "required": True,
+                "reason": f"boundary_signals={boundary_signals}",
+                "record": [
+                    "whether_limit_clears_after_wait",
+                    "whether operator-approved profile/session is available",
+                ],
+            }
+        )
+    if _url_resolution_needed(report):
+        plan.append(
+            {
+                "action": "resolve_exact_filtered_url",
+                "required": True,
+                "reason": "target URL is broad or filter state is not encoded in the URL",
+                "record": [
+                    "platform_filter",
+                    "category_filter",
+                    "date_or_month_filter",
+                    "sort_order",
+                    "pagination_or_total_count",
+                ],
+            }
+        )
+    if _profile_or_session_likely_needed(report, pre_check):
+        plan.append(
+            {
+                "action": "rerun_charles_with_operator_approved_profile_or_engage",
+                "required": True,
+                "reason": "access boundary prevents collection planning with default transport",
+                "record": [
+                    "profile_summary_only",
+                    "no_secret_values",
+                    "approved_scope",
+                ],
+            }
+        )
+    plan.append(
+        {
+            "action": "do_not_run_arthur_collect",
+            "required": True,
+            "reason": "manual_review/restricted protocol has no executable collection_plan",
+        }
+    )
+    return plan
+
+
+def _url_resolution_needed(report: ScoutReport) -> bool:
+    browser_probe = _browser_probe(report)
+    if browser_probe and bool(_get(browser_probe, "url_resolution_needed")):
+        return True
+    parsed = urlparse(report.url or "")
+    path = (parsed.path or "").strip("/")
+    return not path or path in {"rank", "ranking", "channels", "channel", "category", "categories"}
+
+
+def _profile_or_session_likely_needed(report: ScoutReport, pre_check: ProtocolPreCheck) -> bool:
+    browser_probe = _browser_probe(report)
+    if browser_probe and bool(_get(browser_probe, "profile_or_session_likely_needed")):
+        return True
+    if _profile_required(report):
+        return True
+    if pre_check.gate_status in (GateStatus.RESTRICTED.value, GateStatus.NOT_ATTEMPTED.value, GateStatus.PHASE2_ERROR.value):
+        return True
+    if report.rendering_judgment.value == RenderMode.VERIFICATION_GATE.value:
+        return True
+    return report.robots.status_code == 429
+
+
 def _agent_prompt(protocol: ExecutionProtocol) -> str:
     protocol_json = json.dumps(protocol.to_dict(), ensure_ascii=False, indent=2)
     return f"""아래는 크롤링 스카우터 진단기가 생성한 수집 프로토콜입니다.
@@ -340,6 +505,7 @@ def _source_for_best_path(best_path: str) -> str:
     return {
         BestPath.API_DIRECT.value: "api",
         BestPath.REQUESTS.value: "html",
+        BestPath.RSC_PAYLOAD.value: "next_rsc_payload",
         BestPath.SITEMAP_FIRST.value: "sitemap",
         BestPath.PLAYWRIGHT.value: "rendered_dom",
     }[best_path]
@@ -357,13 +523,16 @@ def _api_candidates(report: ScoutReport) -> list[dict]:
     out = []
     for api in _valid_observed_apis(report):
         classification = _classify_api_url(_get(api, "url"))
+        body_summary = _get(api, "body_summary")
+        body_classification = _get(body_summary, "classification") or {}
         out.append(
             {
-                "url": _absolute_url(api.url, report.url),
+                "url": redact_url_secrets(_absolute_url(_get(api, "url"), report.url)),
                 "source": "browser_observed",
-                "status": api.status,
-                "content_type": api.content_type,
-                "api_kind": classification["kind"],
+                "status": _get(api, "status"),
+                "content_type": _get(api, "content_type"),
+                "api_kind": _get(body_classification, "kind") or classification["kind"],
+                "body_summary": body_summary,
             }
         )
     for item in (report.extra_signals or {}).get("api_head") or []:
@@ -371,7 +540,7 @@ def _api_candidates(report: ScoutReport) -> list[dict]:
             classification = _classify_api_url(_get(item, "url"))
             out.append(
                 {
-                    "url": _absolute_url(_get(item, "url"), report.url),
+                    "url": redact_url_secrets(_absolute_url(_get(item, "url"), report.url)),
                     "source": "head",
                     "status": _get(item, "head_status"),
                     "content_type": _get(item, "content_type"),
@@ -383,7 +552,7 @@ def _api_candidates(report: ScoutReport) -> list[dict]:
             classification = _classify_api_url(_get(item, "url"))
             out.append(
                 {
-                    "url": _absolute_url(_get(item, "url"), report.url),
+                    "url": redact_url_secrets(_absolute_url(_get(item, "url"), report.url)),
                     "source": "static",
                     "status": None,
                     "content_type": None,
@@ -396,20 +565,21 @@ def _api_candidates(report: ScoutReport) -> list[dict]:
 def _valid_observed_apis(report: ScoutReport) -> list:
     phase2 = _phase2(report)
     apis = list(_get(phase2, "observed_apis") or [])
-    return [
-        api
-        for api in apis
-        if _get(api, "status") is not None
-        and 200 <= _get(api, "status") < 300
-        and "json" in (_get(api, "content_type") or "").lower()
-        and _same_target_domain(_get(api, "url"), report.url)
-        and _api_usable_for_collection(api)
-    ]
+    out = []
+    for api in apis:
+        if _get(api, "status") is None or not (200 <= _get(api, "status") < 300):
+            continue
+        if "json" not in (_get(api, "content_type") or "").lower():
+            continue
+        if not _api_usable_for_report(api, report):
+            continue
+        out.append(api)
+    return out
 
 
 def _observed_api_urls(report: ScoutReport) -> list[str]:
     phase2 = _phase2(report)
-    return [_absolute_url(_get(api, "url"), report.url) for api in (_get(phase2, "observed_apis") or [])][:5]
+    return [redact_url_secrets(_absolute_url(_get(api, "url"), report.url)) for api in (_get(phase2, "observed_apis") or [])][:5]
 
 
 def _valid_sitemaps(report: ScoutReport) -> list:
@@ -420,6 +590,70 @@ def _valid_sitemaps(report: ScoutReport) -> list:
     ]
 
 
+def _diagnostic_findings(report: ScoutReport, best_path: str) -> dict[str, Any]:
+    usable_apis = _api_candidates(report)
+    raw_api_count = _raw_api_candidate_count(report)
+    if best_path == BestPath.API_DIRECT.value and usable_apis:
+        api_status = "selected"
+        api_reason = "best_path=api_direct"
+    elif usable_apis:
+        api_status = "present_not_selected"
+        api_reason = f"best_path={best_path}"
+    elif raw_api_count:
+        api_status = "rejected"
+        api_reason = "api candidates seen but not confirmed as usable JSON data endpoints"
+    else:
+        api_status = "not_found"
+        api_reason = "no data-like API candidates found"
+
+    sitemap_count = len(report.sitemap_candidates or [])
+    valid_sitemap_count = len(_valid_sitemaps(report))
+    if best_path == BestPath.SITEMAP_FIRST.value and valid_sitemap_count:
+        sitemap_status = "selected"
+        sitemap_reason = "best_path=sitemap_first"
+    elif valid_sitemap_count:
+        sitemap_status = "found"
+        sitemap_reason = f"best_path={best_path}"
+    elif sitemap_count:
+        sitemap_status = "rejected"
+        sitemap_reason = "sitemap candidates seen but not validated as usable XML sitemap"
+    else:
+        sitemap_status = "not_found"
+        sitemap_reason = "no sitemap candidates found"
+
+    rsc_candidates = _rsc_payload_candidates(report)
+    rsc_status = "selected" if best_path == BestPath.RSC_PAYLOAD.value and rsc_candidates else "found" if rsc_candidates else "not_found"
+    return {
+        "api": {
+            "status": api_status,
+            "candidates_seen": raw_api_count,
+            "usable_candidates": len(usable_apis),
+            "reason": api_reason,
+        },
+        "sitemap": {
+            "status": sitemap_status,
+            "candidates_seen": sitemap_count,
+            "usable_candidates": valid_sitemap_count,
+            "reason": sitemap_reason,
+        },
+        "rsc": {
+            "status": rsc_status,
+            "payload_count": len(rsc_candidates),
+            "reason": "RSC payload candidates found" if rsc_candidates else "no RSC payload candidates found",
+        },
+    }
+
+
+def _raw_api_candidate_count(report: ScoutReport) -> int:
+    extra = report.extra_signals or {}
+    count = 0
+    count += len(extra.get("api_grades") or [])
+    count += len(extra.get("api_head") or [])
+    phase2 = _phase2(report)
+    count += len(_get(phase2, "observed_apis") or [])
+    return count
+
+
 def _selected_sitemap_needs_verification(report: ScoutReport) -> bool:
     sitemaps = _valid_sitemaps(report)
     if not sitemaps:
@@ -428,7 +662,41 @@ def _selected_sitemap_needs_verification(report: ScoutReport) -> bool:
     return "html" in (getattr(selected, "head_content_type", "") or "").lower()
 
 
-def _fields(report: ScoutReport) -> list[str]:
+def _selected_api_body_summary(report: ScoutReport) -> dict[str, Any] | None:
+    for candidate in _api_candidates(report):
+        summary = candidate.get("body_summary")
+        if isinstance(summary, dict) and summary.get("captured") and summary.get("parse_status") == "parsed":
+            return summary
+    return None
+
+
+def _api_summary_preferred_paths(summary: dict[str, Any]) -> list[str]:
+    paths = list(_get(summary, "profile_field_paths") or [])
+    if not paths:
+        paths = list(_get(summary, "field_paths") or [])
+    return [str(path) for path in paths if path][:24]
+
+
+def _field_name_from_path(path: str) -> str:
+    token = str(path or "").replace("[]", "").split(".")[-1]
+    return token or str(path)
+
+
+def _fields(report: ScoutReport, best_path: str) -> list[str]:
+    rsc = _rsc_payload_candidates(report)
+    if rsc:
+        keys = []
+        for item in rsc:
+            for key in getattr(item, "keys", []) or []:
+                if key not in keys:
+                    keys.append(key)
+        if keys:
+            return keys[:24]
+    api_summary = _selected_api_body_summary(report) if best_path == BestPath.API_DIRECT.value else None
+    if api_summary:
+        paths = _api_summary_preferred_paths(api_summary)
+        if paths:
+            return [_field_name_from_path(path) for path in paths[:24]]
     ds = (report.extra_signals or {}).get("data_summary") or {}
     keys = _sample_keys(ds.get("sample_keys"))
     if not keys:
@@ -436,7 +704,16 @@ def _fields(report: ScoutReport) -> list[str]:
     return keys or ["value"]
 
 
-def _sample_record_hint(report: ScoutReport, fields: list[str]) -> dict[str, object]:
+def _sample_record_hint(report: ScoutReport, fields: list[str], best_path: str) -> dict[str, object]:
+    api_summary = _selected_api_body_summary(report) if best_path == BestPath.API_DIRECT.value else None
+    if api_summary:
+        samples = _get(api_summary, "sample_scalars") or {}
+        out = {}
+        for path in _api_summary_preferred_paths(api_summary):
+            if path in samples:
+                out[_field_name_from_path(path)] = _truncate_sample_value(samples[path])
+        if out:
+            return out
     ds = (report.extra_signals or {}).get("data_summary") or {}
     for key in ("sample_record", "sample_item", "sample"):
         sample = ds.get(key)
@@ -447,6 +724,12 @@ def _sample_record_hint(report: ScoutReport, fields: list[str]) -> dict[str, obj
 
 def _json_path_hints(report: ScoutReport, best_path: str) -> list[str]:
     hints: list[str] = []
+    if best_path == BestPath.RSC_PAYLOAD.value:
+        indexes = [getattr(item, "index", idx) for idx, item in enumerate(_rsc_payload_candidates(report))]
+        return [f"next_rsc.payloads[{idx}]" for idx in indexes[:8]]
+    api_summary = _selected_api_body_summary(report)
+    if best_path == BestPath.API_DIRECT.value and api_summary:
+        hints.extend([f"$.{path}" for path in _api_summary_preferred_paths(api_summary)])
     ds = _primary_data_summary(report)
     winner = str(ds.get("winner") or "")
     winner_hint = _winner_to_json_path(winner)
@@ -454,7 +737,8 @@ def _json_path_hints(report: ScoutReport, best_path: str) -> list[str]:
         hints.append(winner_hint)
 
     if best_path == BestPath.API_DIRECT.value:
-        hints.extend(["$.items[*]", "$.data[*]", "$.results[*]", "$.products[*]", "$.rows[*]"])
+        if not api_summary:
+            hints.extend(["$.items[*]", "$.data[*]", "$.results[*]", "$.products[*]", "$.rows[*]"])
         if _total_count(report) is not None:
             hints.extend(["$.totalCount", "$.total_count", "$.pagination.total"])
     elif best_path == BestPath.PLAYWRIGHT.value and winner.startswith("html."):
@@ -468,6 +752,8 @@ def _json_path_hints(report: ScoutReport, best_path: str) -> list[str]:
 
 
 def _selector_hints(report: ScoutReport, best_path: str) -> list[str]:
+    if best_path == BestPath.RSC_PAYLOAD.value:
+        return []
     if best_path in (BestPath.API_DIRECT.value, BestPath.SITEMAP_FIRST.value):
         return []
 
@@ -481,7 +767,7 @@ def _selector_hints(report: ScoutReport, best_path: str) -> list[str]:
         if variant:
             hints.append(variant)
 
-    fields = _fields(report)
+    fields = _fields(report, best_path)
     if best_path in (BestPath.REQUESTS.value, BestPath.PLAYWRIGHT.value):
         hints.extend(_field_selector_hints(fields))
 
@@ -499,6 +785,10 @@ def _wait_condition(
         return f"http_response: GET {url} returns 2xx JSON"
     if best_path == BestPath.SITEMAP_FIRST.value:
         return "http_response: sitemap returns 2xx XML and URL list parses"
+    if best_path == BestPath.RSC_PAYLOAD.value:
+        indexes = [str(getattr(item, "index", idx)) for idx, item in enumerate(_rsc_payload_candidates(report))]
+        suffix = ",".join(indexes[:8]) if indexes else "candidate indexes"
+        return f"after GET: extract Next.js RSC payload arrays [{suffix}]"
     if best_path == BestPath.REQUESTS.value:
         if selector_hints:
             return f"after GET: assert repeated selector count > 0 for {selector_hints[0]}"
@@ -627,7 +917,7 @@ def _storage_columns(fields: list[str]) -> list[str]:
 
 
 def _dedup_key(fields: list[str]) -> str | None:
-    for candidate in ("id", "url", "slug", "name", "title"):
+    for candidate in ("id", "channelId", "channelIdHash", "url", "slug", "name", "channelName", "title"):
         if candidate in fields:
             return candidate
     return None
@@ -716,10 +1006,12 @@ def _gate_detail(report: ScoutReport, gate_status: str) -> str:
 
 
 def _risk_level(robots_status: str, gate_status: str, login_required: bool, terms_flag: bool) -> str:
-    if gate_status in (GateStatus.RESTRICTED.value, GateStatus.NOT_ATTEMPTED.value, GateStatus.PHASE2_ERROR.value):
-        return "restricted"
     if robots_status == "disallowed":
         return "high"
+    if gate_status == "budget_exceeded":
+        return "restricted"
+    if gate_status in (GateStatus.RESTRICTED.value, GateStatus.NOT_ATTEMPTED.value, GateStatus.PHASE2_ERROR.value):
+        return "restricted"
     if login_required or terms_flag or robots_status == "unknown":
         return "medium"
     return "low"
@@ -729,12 +1021,72 @@ def _phase2(report: ScoutReport) -> Any | None:
     return (report.extra_signals or {}).get("phase2")
 
 
+def _profile_phase2(report: ScoutReport) -> Any | None:
+    return (report.extra_signals or {}).get("phase2_profile")
+
+
+def _browser_probe(report: ScoutReport) -> dict[str, Any] | None:
+    value = (report.extra_signals or {}).get("browser_probe")
+    return value if isinstance(value, dict) else None
+
+
+def _profile_phase2_cleared(report: ScoutReport) -> bool:
+    phase2 = _profile_phase2(report)
+    return bool(_get(phase2, "checkpoint_cleared") and _get(phase2, "ok"))
+
+
+def _profile_phase2_fallback_path(phase2: Any | None) -> tuple[str, str]:
+    rendered = _get(_get(phase2, "rendered_judgment"), "value", "") or ""
+    if rendered.lower().startswith("ssr_") or rendered == RenderMode.STATIC_HTML.value:
+        return BestPath.REQUESTS.value, "Profile Phase 2 HTML contains data evidence"
+    return BestPath.PLAYWRIGHT.value, "Profile Phase 2 cleared access but reusable data evidence was not confirmed"
+
+
+def _rsc_payload_candidates(report: ScoutReport) -> list:
+    value = (report.extra_signals or {}).get("rsc_payload_candidates")
+    if value:
+        return list(value)
+    phase2 = _profile_phase2(report)
+    value = _get(phase2, "rsc_payload_candidates") or []
+    return list(value)
+
+
+def _profile_summary(report: ScoutReport) -> Any | None:
+    return (report.extra_signals or {}).get("profile_summary")
+
+
+def _profile_required(report: ScoutReport) -> bool:
+    summary = _profile_summary(report)
+    return bool(_get(summary, "provided"))
+
+
+def _protocol_transport(report: ScoutReport) -> str:
+    phase2 = _profile_phase2(report)
+    if phase2 and _get(phase2, "transport"):
+        return str(_get(phase2, "transport"))
+    summary = _profile_summary(report)
+    if summary and _get(summary, "transport"):
+        return str(_get(summary, "transport"))
+    return "httpx"
+
+
 def _same_target_domain(api_url: str, target_url: str) -> bool:
     api_host = (urlparse(api_url or "").hostname or "").lower()
     target_host = (urlparse(target_url or "").hostname or "").lower()
     if not api_host or not target_host:
         return False
     return api_host == target_host or api_host.endswith("." + target_host) or target_host.endswith("." + api_host)
+
+
+def _api_usable_for_report(api: Any, report: ScoutReport) -> bool:
+    api_url = _get(api, "url")
+    if _same_target_domain(api_url, report.url):
+        if body_summary_contextual_only(_get(api, "body_summary")):
+            return False
+        return _api_usable_for_collection(api)
+    if is_allowed_json_api_scope(api_url, report.url):
+        return body_summary_supports_profile_intent(_get(api, "body_summary"))
+    return False
 
 
 def _classify_api_url(url: str | None) -> dict:
@@ -756,6 +1108,11 @@ def _classify_api_url(url: str | None) -> dict:
 
 
 def _api_usable_for_collection(item: Any) -> bool:
+    body_summary = _get(item, "body_summary")
+    if body_summary_supports_profile_intent(body_summary):
+        return True
+    if body_summary_contextual_only(body_summary):
+        return False
     explicit = _get(item, "usable_for_collection")
     if explicit is not None:
         return bool(explicit)
